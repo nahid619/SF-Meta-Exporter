@@ -1,8 +1,12 @@
+// Fonts are part of the app, so they load fast and never depend on another website
+import '@fontsource-variable/inter'
+import '@fontsource-variable/jetbrains-mono'
 import './globals.css'
+import { THEME_SCRIPT } from '@/lib/theme'
 
 export const metadata = {
   title:       'SF Meta Exporter',
-  description: 'Professional Salesforce metadata export, analysis, and automation tooling.',
+  description: 'Export, check, back up and compare Salesforce orgs from the browser.',
   icons: {
     icon:             '/favicon.ico',
     shortcut:         '/favicon.ico',
@@ -14,10 +18,20 @@ export const metadata = {
   },
 }
 
+export const viewport = {
+  width:        'device-width',
+  initialScale: 1,
+  themeColor:   '#101a2e',
+}
+
 export default function RootLayout({ children }) {
   return (
-    <html lang="en">
-      <body>{children}</body>
+    // The script changes <html> before React starts, so React must not complain about it
+    <html lang="en" suppressHydrationWarning>
+      <body>
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+        {children}
+      </body>
     </html>
   )
 }

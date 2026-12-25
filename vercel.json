@@ -1,30 +1,7 @@
 {
-  "functions": {
-    "app/api/switch/deploy/route.js": {
-      "maxDuration": 300
-    },
-    "app/api/reports/export/route.js": {
-      "maxDuration": 300
-    },
-    "app/api/content/export/route.js": {
-      "maxDuration": 300
-    },
-    "app/api/metadata/export/route.js": {
-      "maxDuration": 60
-    },
-    "app/api/picklist/export/route.js": {
-      "maxDuration": 60
-    },
-    "app/api/backup/export/route.js": {
-      "maxDuration": 300
-    },
-    "app/api/backup/restore/route.js": {
-      "maxDuration": 300
-    }
-  },
   "headers": [
     {
-      "source": "/api/(.*)",
+      "source": "/(.*)",
       "headers": [
         {
           "key": "X-Content-Type-Options",
@@ -35,8 +12,16 @@
           "value": "DENY"
         },
         {
-          "key": "X-XSS-Protection",
-          "value": "1; mode=block"
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "Content-Security-Policy",
+          "value": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        },
+        {
+          "key": "Permissions-Policy",
+          "value": "camera=(), microphone=(), geolocation=()"
         }
       ]
     }

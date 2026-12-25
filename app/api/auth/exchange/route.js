@@ -1,108 +1,89 @@
 import { NextResponse } from 'next/server'
-import { getSession } from '@/lib/session'
-import { SalesforceClient } from '@/lib/salesforce/client'
+import crypto from 'crypto'
+import { getSession, saveSession } from '@/lib/session'
+import { isSalesforceUrl } from '@/lib/salesforce/domain'
+import { detectApiVersion, fetchOrgInfo, fetchUserInfo } from '@/lib/salesforce/org'
+
+function sameText(a, b) {
+  const x = Buffer.from(String(a || ''))
+  const y = Buffer.from(String(b || ''))
+  return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y)
+}
+
+const fail = (error, status = 400) => NextResponse.json({ error }, { status })
 
 /**
  * POST /api/auth/exchange
- * Exchanges the Salesforce OAuth auth code for an access token.
- * Mirrors the token-exchange step in oauth_handler.py OAuthWebFlow.authenticate().
+ * Exchanges the Salesforce OAuth code for an access token and finishes the login.
  *
- * Body: { code: string }
- * Returns: { success: true, instanceUrl: string } or { error: string }
+ * Body: { code: string, state: string }
  */
 export async function POST(request) {
-  const { code } = await request.json()
+  const { code, state } = await request.json().catch(() => ({}))
 
-  const session = await getSession()
+  // The first letter says which login this is; the whole text is checked below.
+  const session = await getSession(String(state || '').startsWith('b.') ? 'b' : 'a')
+  const pending = session.pending
 
-  if (!session.pkceVerifier || !session.consumerKey || !session.sfBaseUrl) {
-    return NextResponse.json(
-      { error: 'Session state is missing. Please start the login flow again.' },
-      { status: 400 }
-    )
+  if (!pending?.verifier || !pending.consumerKey || !isSalesforceUrl(pending.sfBaseUrl)) {
+    return fail('This login has expired. Please start again.')
   }
-
-  if (!code?.trim()) {
-    return NextResponse.json({ error: 'No authorization code provided.' }, { status: 400 })
+  if (!sameText(state, pending.state)) {
+    return fail('This reply does not belong to your login. Please start again.')
   }
+  if (!code?.trim()) return fail('Salesforce did not send a login code. Please start again.')
 
-  // Must be identical to the redirect_uri sent in the initiate step.
-  // We stored it in the session so both steps always use the exact same value.
-  const redirectUri = session.redirectUri || 'http://localhost:3000/auth/callback'
-
-  // Exchange auth code for tokens — mirrors requests.post in oauth_handler.py
   let tokenData
   try {
-    const tokenRes = await fetch(`${session.sfBaseUrl}/services/oauth2/token`, {
-      method:  'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    const tokenRes = await fetch(`${pending.sfBaseUrl}/services/oauth2/token`, {
+      method:   'POST',
+      headers:  { 'Content-Type': 'application/x-www-form-urlencoded' },
+      redirect: 'error',
+      signal:   AbortSignal.timeout(30_000),
       body: new URLSearchParams({
         grant_type:    'authorization_code',
         code:          code.trim(),
-        client_id:     session.consumerKey,
-        redirect_uri:  redirectUri,
-        code_verifier: session.pkceVerifier,
+        client_id:     pending.consumerKey,
+        // Must be identical to the redirect_uri sent in the initiate step.
+        redirect_uri:  pending.redirectUri,
+        code_verifier: pending.verifier,
       }),
     })
     tokenData = await tokenRes.json()
   } catch (err) {
-    return NextResponse.json(
-      { error: `Network error contacting Salesforce: ${err.message}` },
-      { status: 502 }
-    )
+    return fail(`Could not reach Salesforce: ${err.message}`, 502)
   }
 
-  // Salesforce error responses — mirrors error handling in oauth_handler.py
-  if (tokenData.error) {
-    const msg = tokenData.error_description || tokenData.error
-    return NextResponse.json({ error: `Login error: ${msg}` }, { status: 400 })
-  }
-
+  if (tokenData.error) return fail(`Salesforce said: ${tokenData.error_description || tokenData.error}`)
   if (!tokenData.access_token || !tokenData.instance_url) {
-    return NextResponse.json(
-      { error: 'Unexpected response from Salesforce. Missing access_token or instance_url.' },
-      { status: 400 }
-    )
+    return fail('Salesforce sent an unexpected reply. Please try again.')
+  }
+  if (!isSalesforceUrl(tokenData.instance_url)) {
+    return fail('The reply points to an address that is not Salesforce, so the login was stopped.')
   }
 
-  // Detect the org's latest API version — mirrors _fetch_org_api_version()
-  const apiVersion = await SalesforceClient.detectApiVersion(
-    tokenData.instance_url,
-    tokenData.access_token
-  )
+  const instanceUrl = new URL(tokenData.instance_url).origin
+  const accessToken = tokenData.access_token
+  const apiVersion  = await detectApiVersion(instanceUrl, accessToken)
 
-  // Fetch user info for display in the dashboard header
-  let userInfo = null
-  try {
-    const client = new SalesforceClient({
-      accessToken: tokenData.access_token,
-      instanceUrl: tokenData.instance_url,
-      apiVersion,
-    })
-    const raw = await client.getUserInfo()
-    if (raw) {
-      userInfo = {
-        username:    raw.preferred_username || raw.email || '',
-        displayName: raw.name || raw.preferred_username || '',
-        email:       raw.email || '',
-        userId:      raw.user_id || '',
-      }
-    }
-  } catch {
-    // Non-fatal — we still proceed without user info
-  }
+  // Both are only for display and warnings, so a failure does not stop the login.
+  const [userInfo, org] = await Promise.all([
+    fetchUserInfo({ instanceUrl, accessToken }),
+    fetchOrgInfo({ instanceUrl, accessToken, apiVersion }),
+  ])
 
-  // Persist to session — clear the temporary pkceVerifier
-  session.accessToken  = tokenData.access_token
-  session.instanceUrl  = tokenData.instance_url
-  session.apiVersion   = apiVersion
-  session.userInfo     = userInfo
-  session.pkceVerifier = undefined   // clear after use
-  await session.save()
+  session.accessToken = accessToken
+  session.refreshToken = tokenData.refresh_token || undefined
+  session.instanceUrl = instanceUrl
+  session.apiVersion  = apiVersion
+  session.org         = org
+  session.consumerKey = pending.consumerKey
+  session.orgType     = pending.orgType
+  session.domain      = pending.domain
+  session.sfBaseUrl   = pending.sfBaseUrl
+  session.userInfo    = userInfo
+  session.pending     = undefined
+  await saveSession(session)
 
-  return NextResponse.json({
-    success:     true,
-    instanceUrl: tokenData.instance_url,
-    apiVersion,
-  })
+  return NextResponse.json({ success: true, instanceUrl, apiVersion })
 }

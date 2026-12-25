@@ -3,28 +3,21 @@
 import { useEffect, useState } from 'react'
 
 /**
- * This page opens inside a popup window after Salesforce redirects back.
- * It exchanges the auth code for a token, then posts LOGIN_SUCCESS to the
- * parent window and closes itself.
- *
- * Mirrors the _CallbackHandler in oauth_handler.py — same three states:
- * processing → success → (close) or error → (close).
- *
- * IMPORTANT: the error branches also auto-close after a delay. Leaving the
- * popup open caused retries to re-use the stale window (named-target reuse),
- * which combined with Salesforce's SSO cookie made it look like the second
- * attempt failed without ever showing a login form.
+ * Salesforce sends the login window back to this page. It finishes the login, tells
+ * the page that opened it, and closes itself, also after an error: an old window that
+ * stays open would be used again by the next try.
  */
 const ERROR_CLOSE_DELAY_MS   = 2500
 const SUCCESS_CLOSE_DELAY_MS = 1400
 
 export default function CallbackPage() {
   const [status,  setStatus]  = useState('processing') // 'processing' | 'success' | 'error'
-  const [message, setMessage] = useState('Completing login…')
+  const [message, setMessage] = useState('Finishing your login…')
 
   useEffect(() => {
     const params     = new URLSearchParams(window.location.search)
     const code       = params.get('code')
+    const state      = params.get('state')
     const sfError    = params.get('error')
     const sfErrorDesc = params.get('error_description')
 
@@ -36,7 +29,7 @@ export default function CallbackPage() {
     }
 
     if (!code) {
-      failWith('No authorization code in callback URL.')
+      failWith('Salesforce did not send a login code. Please try again.')
       return
     }
 
@@ -44,7 +37,7 @@ export default function CallbackPage() {
     fetch('/api/auth/exchange', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
+      body: JSON.stringify({ code, state }),
     })
       .then(r => r.json())
       .then(data => {
@@ -53,6 +46,12 @@ export default function CallbackPage() {
         } else {
           setStatus('success')
           setMessage(`Connected to ${data.instanceUrl || 'Salesforce'}`)
+          // Some phones open the login in a separate tab without a link to the
+          // first one. Then this tab continues to the dashboard by itself.
+          if (!window.opener || window.opener.closed) {
+            window.location.replace(state?.startsWith('b.') ? '/dashboard/compare' : '/dashboard')
+            return
+          }
           notifyParent('LOGIN_SUCCESS')
           // Close popup after a short delay so user sees the success screen
           setTimeout(() => window.close(), SUCCESS_CLOSE_DELAY_MS)
@@ -85,11 +84,11 @@ export default function CallbackPage() {
   const icons = { processing: '⏳', success: '✅', error: '❌' }
   const titles = {
     processing: 'Connecting…',
-    success:    'Login Successful!',
-    error:      'Login Failed',
+    success:    'You are connected',
+    error:      'Login did not work',
   }
   const subtexts = {
-    processing: 'Exchanging credentials with Salesforce.',
+    processing: 'This takes a few seconds.',
     success:    'This window will close automatically.',
     error:      'This window will close automatically. You can retry from the main page.',
   }
@@ -100,25 +99,15 @@ export default function CallbackPage() {
         <div className="callback-icon">{icons[status]}</div>
         <h2 className="callback-title">{titles[status]}</h2>
         <p className="callback-msg">{message}</p>
-        <p className="callback-msg" style={{ marginTop: '8px', opacity: 0.6, fontSize: '12px' }}>
+        <p className="callback-msg" style={{ margin: '8px 0 20px' }}>
           {subtexts[status]}
         </p>
         {status === 'error' && (
           <button
             onClick={() => window.close()}
-            style={{
-              marginTop: '20px',
-              padding: '8px 20px',
-              background: 'var(--bg-card-alt)',
-              border: '1px solid var(--border-hi)',
-              borderRadius: 'var(--radius-sm)',
-              color: 'var(--text-2)',
-              cursor: 'pointer',
-              fontSize: '13px',
-              fontFamily: 'var(--font-outfit)',
-            }}
+            className="btn-plain"
           >
-            Close Now
+            Close
           </button>
         )}
       </div>

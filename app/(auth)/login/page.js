@@ -3,6 +3,11 @@
 import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import dynamic from 'next/dynamic'
+import { toLoginUrl, DOMAIN_HELP } from '@/lib/salesforce/domain'
+import { startLogin } from '@/lib/login'
+import { GROUPS, TOOLS } from '@/lib/menu'
+import Icon from '@/components/ui/Icon'
+import ThemeButton from '@/components/ThemeButton'
 
 // SetupGuide uses window APIs — load client-side only
 const SetupGuide = dynamic(() => import('@/components/SetupGuide'), { ssr: false })
@@ -12,60 +17,6 @@ const SF_CLOUD = (
     <path d="M8.3 2.4a3.7 3.7 0 0 1 6.6 1.5A3 3 0 0 1 17 9.5H5.5a3 3 0 0 1-.4-6 3.7 3.7 0 0 1 3.2-1.1Z" fill="currentColor"/>
   </svg>
 )
-
-function CallbackUrlBox() {
-  const [url, setUrl] = useState('')
-  const [copied, setCopied] = useState(false)
-
-  useEffect(() => {
-    setUrl(window.location.origin + '/auth/callback')
-  }, [])
-
-  async function copy() {
-    try { await navigator.clipboard.writeText(url) } catch {}
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
-
-  if (!url) return null
-  return (
-    <div style={{
-      marginBottom: '20px',
-      padding: '10px 12px',
-      background: 'var(--accent-dim)',
-      border: '1px solid var(--accent)',
-      borderRadius: 'var(--radius-sm)',
-    }}>
-      <div style={{ fontSize: '10px', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: '#93c5fd', marginBottom: '6px' }}>
-        ① Paste this into your Salesforce External Client App → Callback URL
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-        <code style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: '11.5px', color: '#6ee7b7', wordBreak: 'break-all' }}>
-          {url}
-        </code>
-        <button
-          onClick={copy}
-          style={{ padding: '3px 10px', fontSize: '11px', background: copied ? 'var(--green-dim)' : 'var(--bg-input)', border: `1px solid ${copied ? 'var(--green)' : 'var(--border-hi)'}`, borderRadius: 'var(--radius-sm)', color: copied ? '#6ee7b7' : 'var(--text-3)', cursor: 'pointer', fontFamily: 'var(--font-outfit)', whiteSpace: 'nowrap', flexShrink: 0 }}
-        >
-          {copied ? '✓ Copied' : 'Copy'}
-        </button>
-      </div>
-      <div style={{ marginTop: '5px', fontSize: '10.5px', color: '#93c5fd' }}>
-        ② Then paste your Consumer Key below and click Connect
-      </div>
-    </div>
-  )
-}
-
-const MODULES = [
-  { icon: '📊', label: 'Picklist Exporter'  },
-  { icon: '🔍', label: 'Metadata Exporter'  },
-  { icon: '📁', label: 'File Downloader'    },
-  { icon: '💻', label: 'SOQL Runner'        },
-  { icon: '⚡', label: 'SF Switch'          },
-  { icon: '📈', label: 'Report Exporter'    },
-  { icon: '🔁', label: 'Backup & Restore'   },
-]
 
 export default function LoginPage() {
   const router = useRouter()
@@ -78,20 +29,21 @@ export default function LoginPage() {
   const [statusMsg,     setStatusMsg]     = useState(null)
   const [showGuide,     setShowGuide]     = useState(false)
   const [isResetting,   setIsResetting]   = useState(false)
+  const [setupError,    setSetupError]    = useState(null) // the server is missing its secret key
 
-  const popupRef = useRef(null)
-  const pollRef  = useRef(null)
+  const loginRef = useRef(null)
 
   useEffect(() => {
     const saved = localStorage.getItem('sfmeta_consumer_key')
     if (saved) setConsumerKey(saved)
+
+    fetch('/api/auth/session', { cache: 'no-store' })
+      .then(r => r.json())
+      .then(data => { if (data.setupError) setSetupError(data.setupError) })
+      .catch(() => {})
   }, [])
 
-  useEffect(() => () => {
-    clearInterval(pollRef.current)
-    try { popupRef.current?.close?.() } catch {}
-    popupRef.current = null
-  }, [])
+  useEffect(() => () => loginRef.current?.close(), [])
 
   /**
    * Builds the Salesforce session-logout URL for the currently selected org.
@@ -101,15 +53,19 @@ export default function LoginPage() {
   function buildSfLogoutUrl() {
     if (orgType === 'sandbox')    return 'https://test.salesforce.com/secur/logout.jsp'
     if (orgType === 'custom' && customDomain.trim()) {
-      const host = customDomain.replace(/^https?:\/\//, '').replace(/\/$/, '').trim()
-      return `https://${host}/secur/logout.jsp`
+      const base = toLoginUrl(customDomain)
+      if (base) return `${base}/secur/logout.jsp`
     }
     return 'https://login.salesforce.com/secur/logout.jsp'
   }
 
   async function handleLogin() {
     if (!consumerKey.trim()) {
-      setError('Consumer Key is required. Click ? to see setup instructions.')
+      setError('Enter your Consumer Key first. The setup guide shows where to find it.')
+      return
+    }
+    if (orgType === 'custom' && !toLoginUrl(customDomain)) {
+      setError(customDomain.trim() ? DOMAIN_HELP : 'Enter your My Domain address first.')
       return
     }
 
@@ -117,80 +73,18 @@ export default function LoginPage() {
     setError(null)
     setStatusMsg(null)
 
-    // NOTE: we used to save the consumer key to localStorage here, before we
-    // knew it was valid. That made invalid keys sticky across page refreshes.
-    // It's now saved only after a successful exchange (see LOGIN_SUCCESS).
-
     try {
-      const res  = await fetch('/api/auth/initiate', {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ consumerKey, orgType, domain: customDomain }),
-      })
-      const data = await res.json()
-
-      if (data.error) { setError(data.error); setIsLoading(false); return }
-
-      // Close any leftover popup from a previous attempt before opening a new
-      // one. Combined with the unique window name below, this guarantees the
-      // user gets a fresh popup every time, never a reused stale one.
-      try { popupRef.current?.close() } catch {}
-      popupRef.current = null
-
-      const w = 620, h = 720
-      const left = Math.round((window.screen.width - w) / 2)
-      const top  = Math.round((window.screen.height - h) / 2)
-
-      // Unique window name per attempt — defeats browser named-target reuse.
-      const popupName = `sfmeta_auth_${Date.now()}`
-      popupRef.current = window.open(
-        data.authUrl, popupName,
-        `width=${w},height=${h},left=${left},top=${top},toolbar=no,menubar=no,location=no`
-      )
-
-      if (!popupRef.current) {
-        setError('Popup was blocked. Allow popups for this page and try again.')
-        setIsLoading(false)
-        return
-      }
-
-      // Bring the popup to the front. Without this, on some browsers a reused
-      // or backgrounded popup stays hidden behind the main window.
-      try { popupRef.current.focus() } catch {}
-
-      setStatusMsg('Waiting for Salesforce login in popup…')
-
-      function handleMessage(evt) {
-        if (evt.origin !== window.location.origin) return
-        if (evt.data === 'LOGIN_SUCCESS') {
-          cleanup()
-          // Only persist the consumer key now that we know it works.
-          localStorage.setItem('sfmeta_consumer_key', consumerKey.trim())
-          setStatusMsg('✓ Connected! Loading dashboard…')
-          setTimeout(() => router.push('/dashboard'), 700)
-        } else if (typeof evt.data === 'string' && evt.data.startsWith('LOGIN_ERROR:')) {
-          cleanup()
-          setError(evt.data.replace('LOGIN_ERROR:', ''))
-          setIsLoading(false)
-          setStatusMsg(null)
-        }
-      }
-
-      window.addEventListener('message', handleMessage)
-      pollRef.current = setInterval(() => {
-        if (popupRef.current?.closed) {
-          cleanup()
-          setIsLoading(prev => { if (prev) { setError('Popup closed before completing login.'); setStatusMsg(null) } return false })
-        }
-      }, 800)
-
-      function cleanup() {
-        window.removeEventListener('message', handleMessage)
-        clearInterval(pollRef.current)
-        popupRef.current = null
-      }
+      loginRef.current?.close()
+      loginRef.current = startLogin({ consumerKey, orgType, domain: customDomain })
+      setStatusMsg('Log in to Salesforce in the window that opens…')
+      await loginRef.current.done
+      // Saved only now, because a wrong key should not come back after a reload
+      localStorage.setItem('sfmeta_consumer_key', consumerKey.trim())
+      setStatusMsg('Connected. Opening the dashboard…')
+      setTimeout(() => router.push('/dashboard'), 700)
     } catch (err) {
       setError(err.message)
+      setStatusMsg(null)
       setIsLoading(false)
     }
   }
@@ -207,7 +101,7 @@ export default function LoginPage() {
     if (isResetting) return
     setIsResetting(true)
     setError(null)
-    setStatusMsg('Clearing session…')
+    setStatusMsg('Clearing the saved login…')
 
     try {
       // 1. Nuke our own session
@@ -228,11 +122,9 @@ export default function LoginPage() {
       setTimeout(() => { try { lw?.close() } catch {} }, 1800)
 
       // 4. Reset any popup state we were holding
-      try { popupRef.current?.close() } catch {}
-      popupRef.current = null
-      clearInterval(pollRef.current)
+      loginRef.current?.close()
 
-      setStatusMsg('✓ Cleared. You can connect again with a fresh session.')
+      setStatusMsg('Cleared. You can connect again.')
       setTimeout(() => setStatusMsg(null), 2500)
     } catch (err) {
       setError(`Reset failed: ${err.message}`)
@@ -247,25 +139,8 @@ export default function LoginPage() {
       <div className="login-wrap bg-dots">
         <div className="login-card" style={{ position: 'relative' }}>
 
-          {/* ── Help / Setup Guide button ──────────────────────────────── */}
-          <button
-            onClick={() => setShowGuide(true)}
-            title="Salesforce setup instructions"
-            style={{
-              position: 'absolute', top: '14px', right: '14px', zIndex: 10,
-              width: '28px', height: '28px', borderRadius: '50%',
-              background: 'var(--bg-input)',
-              border: '1px solid var(--border-hi)',
-              color: 'var(--text-3)',
-              fontSize: '13px', fontWeight: 700,
-              cursor: 'pointer',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              transition: 'border-color 0.15s, color 0.15s',
-              fontFamily: 'var(--font-mono)',
-            }}
-          >
-            ?
-          </button>
+          <ThemeButton className="login-help login-theme" />
+          <button type="button" className="login-help" onClick={() => setShowGuide(true)} aria-label="Open the setup guide">?</button>
 
           {/* ── Left branding panel ──────────────────────────────────────── */}
           <aside className="login-brand">
@@ -281,52 +156,34 @@ export default function LoginPage() {
             </div>
 
             <p className="brand-desc">
-              Professional Salesforce metadata tooling for admins, DevOps engineers, and data analysts.
+              Export, back up and manage your Salesforce org from the browser.
             </p>
 
             <div className="brand-divider" />
 
-            <div style={{ fontSize: '11px', color: 'var(--text-3)', marginBottom: '10px', letterSpacing: '0.06em', textTransform: 'uppercase', fontWeight: 600 }}>
-              7 Modules
-            </div>
+            <h2 className="login-tools-title">{TOOLS.length} tools</h2>
 
             <div className="module-list">
-              {MODULES.map(m => (
-                <div key={m.label} className="module-item">
-                  <span style={{ fontSize: '14px' }}>{m.icon}</span>
-                  <span>{m.label}</span>
+              {GROUPS.map(group => (
+                <div key={group.title} className="module-group" style={{ '--hue': group.hue }}>
+                  <h3>{group.title}</h3>
+                  {group.tools.map(tool => (
+                    <div key={tool.id} className="module-item"><Icon name={tool.icon} size={17} /><span>{tool.name}</span></div>
+                  ))}
                 </div>
               ))}
             </div>
 
-            {/* Setup help teaser */}
-            <button
-              onClick={() => setShowGuide(true)}
-              style={{
-                marginTop: '20px',
-                padding: '8px 12px',
-                background: 'var(--accent-dim)',
-                border: '1px solid var(--accent)',
-                borderRadius: 'var(--radius-sm)',
-                color: '#bfdbfe',
-                fontSize: '12px',
-                cursor: 'pointer',
-                textAlign: 'left',
-                fontFamily: 'var(--font-outfit)',
-                width: '100%',
-                lineHeight: 1.4,
-              }}
-            >
-              ⚙ First time? Click to see how to create the Salesforce External Client App →
+            <button type="button" className="login-guide-btn" onClick={() => setShowGuide(true)}>
+              <strong>First time here?</strong> Follow the setup guide. It takes about 10 minutes.
             </button>
-
           </aside>
 
           {/* ── Right form panel ─────────────────────────────────────────── */}
-          <section className="login-form-panel">
+          <main className="login-form-panel">
             <h1 className="form-heading">Connect to Salesforce</h1>
             <p className="form-subheading">
-              Sign in via OAuth 2.0 PKCE — no password stored.
+              You log in on Salesforce&apos;s own page. This app never sees your password.
             </p>
 
             {/* Consumer Key */}
@@ -346,28 +203,24 @@ export default function LoginPage() {
                 spellCheck={false}
               />
               <p className="field-hint">
-                From Setup → App Manager → External Client App.{' '}
-                <button
-                  onClick={() => setShowGuide(true)}
-                  style={{ background: 'none', border: 'none', color: 'var(--accent-hi)', cursor: 'pointer', fontSize: 'inherit', padding: 0, fontFamily: 'inherit' }}
-                >
-                  Setup guide →
-                </button>
+                Don&apos;t have one yet?{' '}
+                <button type="button" className="link-btn" onClick={() => setShowGuide(true)}>Open the setup guide</button>
               </p>
             </div>
 
             {/* Org type */}
             <div className="field-group">
-              <label className="field-label">Org Type</label>
-              <div className="seg-control">
+              <div className="field-label" id="org-type-label">Org type</div>
+              <div className="seg-control" role="group" aria-labelledby="org-type-label">
                 {[
                   { value: 'production', label: 'Production'    },
                   { value: 'sandbox',    label: 'Sandbox'       },
-                  { value: 'custom',     label: 'Custom Domain' },
+                  { value: 'custom',     label: 'My Domain'     },
                 ].map(opt => (
                   <button
                     key={opt.value}
                     type="button"
+                    aria-pressed={orgType === opt.value}
                     className={`seg-btn ${orgType === opt.value ? 'active' : ''}`}
                     onClick={() => { setOrgType(opt.value); setError(null) }}
                   >
@@ -380,7 +233,7 @@ export default function LoginPage() {
             {/* Custom domain */}
             {orgType === 'custom' && (
               <div className="field-group">
-                <label className="field-label" htmlFor="custom-domain">My Domain</label>
+                <label className="field-label" htmlFor="custom-domain">My Domain address</label>
                 <input
                   id="custom-domain"
                   type="text"
@@ -389,7 +242,10 @@ export default function LoginPage() {
                   value={customDomain}
                   onChange={e => setCustomDomain(e.target.value)}
                   autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                 />
+                <p className="field-hint">In Salesforce: Setup → My Domain → Current My Domain URL.</p>
               </div>
             )}
 
@@ -398,7 +254,7 @@ export default function LoginPage() {
               type="button"
               className="btn-primary"
               onClick={handleLogin}
-              disabled={isLoading || isResetting}
+              disabled={isLoading || isResetting || !!setupError}
             >
               {isLoading
                 ? <><div className="spinner" /> Waiting for Salesforce…</>
@@ -406,37 +262,25 @@ export default function LoginPage() {
               }
             </button>
 
-            {/* Reset / Start Fresh — explicit recovery path */}
             <button
               type="button"
+              className="btn-plain"
               onClick={handleReset}
               disabled={isResetting}
-              title="Clear cached session and Salesforce login. Use this if you're switching orgs or got stuck on an error."
-              style={{
-                marginTop: '10px',
-                width: '100%',
-                padding: '8px 12px',
-                background: 'transparent',
-                border: '1px solid var(--border-hi)',
-                borderRadius: 'var(--radius-sm)',
-                color: 'var(--text-3)',
-                fontSize: '12px',
-                cursor: isResetting ? 'wait' : 'pointer',
-                fontFamily: 'var(--font-outfit)',
-                opacity: isResetting ? 0.6 : 1,
-              }}
+              style={{ marginTop: '12px', width: '100%' }}
             >
-              {isResetting ? 'Clearing…' : '↻ Reset / Switch Org (clear cached session)'}
+              {isResetting ? 'Clearing…' : 'Clear saved login and start over'}
             </button>
 
-            {error && <div className="form-error">⚠ {error}</div>}
+            {setupError && <div className="form-error" role="alert"><strong>The app is not set up yet.</strong><br />{setupError}</div>}
+            {error && <div className="form-error" role="alert">{error}</div>}
             {statusMsg && !error && (
               <div className="form-status">
-                <div className="spinner" style={{ borderTopColor: 'var(--green)', borderColor: 'rgba(16,185,129,0.3)' }} />
+                <div className="spinner" aria-hidden />
                 {statusMsg}
               </div>
             )}
-          </section>
+          </main>
         </div>
       </div>
 
